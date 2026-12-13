@@ -1,0 +1,110 @@
+name: Live matches main
+
+# Safety net for auto-merged commits.
+#
+# Deploy verification (deploy-verify.yml) runs on push to main. A merge made
+# with the GITHUB_TOKEN, which is how dependabot-automerge.yml enables
+# auto-merge, may not start push workflows, so Deploy verification may never
+# run for that commit. This workflow does not depend on a push event: every 30
+# minutes it asks GitHub for the head of main and asks the live services which
+# commit they run. If they still differ after 15 minutes, the run fails, and a
+# failed scheduled run emails the repo owner.
+#
+# Same public endpoints as Deploy verification, one unauthenticated GET per
+# surface per attempt. The GitHub API call uses this run's own read-only token.
+# No checkout, no secrets, nothing deploys, writes or changes state.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # A new run while one is still waiting would check the same thing.
+  group: live-matches-main
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Live services run the head of main
+    # pinned: ubuntu-latest moved to 26.04 and Python 3.11.9 is not published for it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Compare main with /api/health and the frontend build-commit tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEALTH_URL: https://threatscan-production.up.railway.app/api/health
+          FRONTEND_URL: https://threat-scan.vercel.app
+          # Deploys take a few minutes. Same window as Deploy verification.
+          DEADLINE_SECONDS: "900"
+          POLL_INTERVAL_SECONDS: "60"
+        run: |
+          set -uo pipefail
+
+          # Prints the commit a surface reports, or nothing.
+          backend_commit() {
+            code=$(curl --silent --show-error --location --max-time 20 \
+                     -o body.json -w '%{http_code}' "$HEALTH_URL" || echo "000")
+            [ "$code" = "200" ] || return 0
+            jq -r 'if type == "object" then (.commit // "") else "" end' body.json 2>/dev/null || true
+          }
+          frontend_commit() {
+            code=$(curl --silent --show-error --location --max-time 20 \
+                     -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+                     -o page.html -w '%{http_code}' "$FRONTEND_URL" || echo "000")
+            [ "$code" = "200" ] || return 0
+            grep -o '<meta name="build-commit" content="[^"]*"' page.html \
+              | sed 's/.*content="//; s/"$//' | head -1 || true
+          }
+          # True if $2 is a full SHA or an abbreviation (7+ hex) of main ($1).
+          matches() {
+            [[ "$2" =~ ^[0-9a-f]{7,40}$ ]] || return 1
+            case "$1" in "$2"*) return 0 ;; esac
+            return 1
+          }
+
+          deadline=$(( $(date +%s) + DEADLINE_SECONDS ))
+          attempt=0
+          while :; do
+            attempt=$(( attempt + 1 ))
+            # Re-read main every attempt: if main moves while we wait, the
+            # newest commit is the one that should be live.
+            main_sha=$(gh api "repos/$REPO/commits/main" --jq .sha 2>/dev/null || echo "")
+            backend=$(backend_commit)
+            frontend=$(frontend_commit)
+
+            ok=1
+            [ -n "$main_sha" ] || ok=0
+            matches "$main_sha" "$backend" || ok=0
+            matches "$main_sha" "$frontend" || ok=0
+
+            if [ "$ok" = "1" ]; then
+              echo "::notice title=Live matches main::main $main_sha, backend $backend, frontend $frontend"
+              echo "Matched after $attempt attempt(s)."
+              exit 0
+            fi
+
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              break
+            fi
+            echo "attempt $attempt: main=${main_sha:-?} backend=${backend:-none} frontend=${frontend:-none}, retrying in ${POLL_INTERVAL_SECONDS}s"
+            sleep "$POLL_INTERVAL_SECONDS"
+          done
+
+          echo "::error title=Live does not match main::main ${main_sha:-?}, backend ${backend:-none}, frontend ${frontend:-none}"
+          echo
+          echo "After ${DEADLINE_SECONDS}s and $attempt attempts:"
+          echo "  main head        : ${main_sha:-(GitHub API gave no answer)}"
+          echo "  backend /api/health commit : ${backend:-(none reported)}"
+          echo "  frontend build-commit      : ${frontend:-(none reported)}"
+          echo
+          echo "Either a deploy failed or stalled, or the last merge to main was"
+          echo "never deployed. Check the Railway and Vercel deploy logs, then run"
+          echo "Deploy verification by hand (workflow_dispatch) once it is fixed."
+          exit 1

@@ -250,6 +250,8 @@ Dependabot PRs are sorted into three lanes:
 
 The workflow never checks out or runs PR code. It reads Dependabot's metadata and the PR's file list through the API, checks every dependency in a grouped PR on its own, and leaves anything it cannot prove is GREEN for manual review. It does nothing until "Allow auto-merge" is turned on in the repository settings.
 
+A merge made by the workflow's token may not start push workflows, so Deploy verification may not run after an auto-merge. `.github/workflows/live-matches-main.yml` covers that: every 30 minutes it checks that the live backend and frontend run the head of `main`, and fails if they still differ after 15 minutes.
+
 ## Contributing
 
 Pull requests welcome. Please open an issue first for major changes.
