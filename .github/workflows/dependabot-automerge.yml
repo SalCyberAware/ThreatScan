@@ -1,0 +1,195 @@
+name: Dependabot auto-merge (GREEN lane pilot)
+
+# Lane rules (see README, "Dependency update lanes"):
+#
+#   GREEN  merged automatically once every required check passes:
+#            - github-actions minor or patch bumps that change nothing but
+#              pinned `uses:` lines
+#            - Docker base image digest refreshes (same tag, new digest)
+#            - npm devDependency semver-patch or semver-minor bumps
+#   AMBER  runtime patch or minor bumps, lockfile regenerations.
+#          A human reviews and merges.
+#   RED    any major on a runtime dependency; anything touching security
+#          controls, auth, CSP, rate limits, verdict logic, prompts, workflow
+#          permissions, Dockerfile bases beyond a digest refresh, keys or
+#          paid calls. A human reviews and merges.
+#
+# This workflow only ever ENABLES auto-merge (rebase) for GREEN. GitHub then
+# merges when the required checks in the main ruleset pass. Anything that is
+# not provably GREEN is left alone for manual review, and the job still
+# passes, so a skipped PR is not shown as a failure.
+#
+# Safety properties:
+#   - Trigger is pull_request, never pull_request_target. The PR's code is
+#     never checked out or run; the decision reads Dependabot's commit
+#     metadata and the PR's file list and patches through the API, as data.
+#   - The job runs only when both the actor and the triggering actor are
+#     dependabot[bot], the PR was opened by dependabot[bot], and every commit
+#     on it is by dependabot[bot].
+#   - Grouped PRs: fetch-metadata reports one entry per updated dependency in
+#     updated-dependencies-json. Every entry is checked on its own, so one
+#     major, one runtime dependency or one unknown update type in a group
+#     keeps the whole PR out of GREEN.
+#   - The changed files and lines are checked against what the lane allows,
+#     so a PR cannot claim to be one thing and change another.
+#   - A PR that touches this file, or whose release notes mention maintainer
+#     changes, is never auto-merged.
+#   - Auto-merge is pinned to the head SHA that was checked.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  green-lane:
+    name: Dependabot GREEN lane
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.triggering_actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Read Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Classify lane and enable auto-merge for GREEN only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
+          MAINTAINER_CHANGES: ${{ steps.meta.outputs.maintainer-changes }}
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "::notice title=Not GREEN lane::$1. Left for manual review."
+            exit 0
+          }
+
+          # Lines added or removed in one file's patch (or all files when
+          # no name is given). Context lines and diff markers are dropped.
+          changed_lines() {
+            jq -r --arg f "${1:-}" \
+              '.[] | select($f == "" or .filename == $f) | .patch' <<<"$files" \
+              | grep -E '^[+-]' || true
+          }
+
+          repo="$GITHUB_REPOSITORY"
+
+          # Who wrote the PR: every commit must be Dependabot's.
+          authors=$(gh api --paginate "repos/$repo/pulls/$PR_NUMBER/commits" \
+            --jq '.[] | (.author.login // "unknown")' | sort -u)
+          [ "$authors" = "dependabot[bot]" ] \
+            || skip "a commit on this PR is not by dependabot[bot]"
+
+          [ "$MAINTAINER_CHANGES" != "true" ] \
+            || skip "the release notes mention maintainer changes"
+
+          count=$(jq 'length' <<<"$DEPS_JSON")
+          [ "$count" -ge 1 ] || skip "fetch-metadata found no updated dependencies"
+          echo "Ecosystem: $ECOSYSTEM, dependencies: $count"
+          jq -r '.[] | "  \(.dependencyName) \(.prevVersion) -> \(.newVersion) [\(.dependencyType), \(.updateType)]"' <<<"$DEPS_JSON"
+
+          files=$(gh api --paginate "repos/$repo/pulls/$PR_NUMBER/files" \
+            --jq '.[] | {filename, status, patch}' | jq -s '.')
+          jq -r '.[] | "  file: \(.filename) (\(.status))"' <<<"$files"
+
+          jq -e 'all(.[]; .filename != ".github/workflows/dependabot-automerge.yml")' \
+            <<<"$files" >/dev/null || skip "the PR touches the auto-merge workflow itself"
+          jq -e 'all(.[]; .status == "modified")' <<<"$files" >/dev/null \
+            || skip "the PR adds, removes or renames a file"
+
+          every_minor_or_patch() {
+            jq -e 'all(.[]; .updateType == "version-update:semver-minor"
+                         or .updateType == "version-update:semver-patch")' \
+              <<<"$DEPS_JSON" >/dev/null
+          }
+
+          case "$ECOSYSTEM" in
+            github_actions)
+              every_minor_or_patch || skip "an action update is not minor or patch"
+              jq -e 'all(.[]; (.filename | startswith(".github/workflows/")) and .patch != null)' \
+                <<<"$files" >/dev/null || skip "a changed file is outside .github/workflows"
+              lines=$(changed_lines)
+              [ -n "$lines" ] || skip "no changed lines found"
+              uses_re='^[+-][[:space:]]*(- )?uses: [A-Za-z0-9._/-]+@[0-9a-f]{40} # v?[0-9]+(\.[0-9]+)*$'
+              if grep -Evq "$uses_re" <<<"$lines"; then
+                skip "a workflow change is more than a pinned action version bump"
+              fi
+              removed=$({ grep '^-' <<<"$lines" || true; } | sed -E 's/^-[[:space:]]*(- )?uses: ([^@]+)@.*/\2/' | sort)
+              added=$({ grep '^+' <<<"$lines" || true; } | sed -E 's/^\+[[:space:]]*(- )?uses: ([^@]+)@.*/\2/' | sort)
+              [ "$removed" = "$added" ] || skip "the set of actions used changes"
+              ;;
+
+            docker)
+              # Digest refresh only: one Dockerfile, FROM lines only, same
+              # image and tag before and after, only the digest moves.
+              jq -e 'length == 1 and (.[0].filename | test("(^|/)Dockerfile$")) and .[0].patch != null' \
+                <<<"$files" >/dev/null || skip "the PR changes more than one Dockerfile"
+              lines=$(changed_lines)
+              [ -n "$lines" ] || skip "no changed lines found"
+              from_re='^[+-]FROM [^[:space:]@]+@sha256:[0-9a-f]{64}( [Aa][Ss] [^[:space:]]+)?$'
+              if grep -Evq "$from_re" <<<"$lines"; then
+                skip "the Dockerfile change is more than a FROM digest"
+              fi
+              strip='s/^[+-]FROM ([^@]+)@sha256:[0-9a-f]{64}(.*)$/\1\2/'
+              removed=$({ grep '^-' <<<"$lines" || true; } | sed -E "$strip" | sort)
+              added=$({ grep '^+' <<<"$lines" || true; } | sed -E "$strip" | sort)
+              [ -n "$removed" ] && [ "$removed" = "$added" ] \
+                || skip "the image name or tag changes, not only the digest"
+              ;;
+
+            npm_and_yarn)
+              jq -e 'all(.[]; .dependencyType == "direct:development")' <<<"$DEPS_JSON" >/dev/null \
+                || skip "a runtime or indirect dependency is updated"
+              every_minor_or_patch || skip "an npm update is not minor or patch"
+              dirs=$(jq -r '.[].filename' <<<"$files" | sed -E 's#/[^/]+$##' | sort -u)
+              case "$dirs" in
+                backend|frontend) ;;
+                *) skip "the changed files are not all in backend/ or frontend/" ;;
+              esac
+              jq -e --arg d "$dirs" \
+                'all(.[]; .filename == "\($d)/package.json" or .filename == "\($d)/package-lock.json")
+                 and any(.[]; .filename == "\($d)/package.json" and .patch != null)' \
+                <<<"$files" >/dev/null || skip "files other than package.json and package-lock.json change"
+              pkg_lines=$(changed_lines "$dirs/package.json")
+              if grep -Evq '^[+-][[:space:]]*"[^"]+": "[^"]+",?$' <<<"$pkg_lines"; then
+                skip "package.json changes more than dependency versions"
+              fi
+              names=$(sed -E 's/^[+-][[:space:]]*"([^"]+)".*/\1/' <<<"$pkg_lines" | sort -u)
+              known=$(jq -r '.[].dependencyName' <<<"$DEPS_JSON" | sort -u)
+              extra=$(comm -23 <(echo "$names") <(echo "$known"))
+              [ -z "$extra" ] || skip "package.json changes a package Dependabot did not report"
+              ;;
+
+            *)
+              skip "ecosystem '$ECOSYSTEM' is never in the GREEN lane"
+              ;;
+          esac
+
+          allowed=$(gh api "repos/$repo" --jq '.allow_auto_merge')
+          if [ "$allowed" != "true" ]; then
+            echo "::notice title=GREEN lane::PR is GREEN, but Allow auto-merge is off in repo settings. Nothing enabled."
+            exit 0
+          fi
+
+          echo "GREEN lane: enabling auto-merge (rebase) at $HEAD_SHA"
+          gh pr merge "$PR_URL" --auto --rebase --match-head-commit "$HEAD_SHA"

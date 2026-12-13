@@ -238,6 +238,18 @@ module.exports = { scanUrl, scanIp, scanHash, scanDomain };
 
 ---
 
+## Dependency update lanes
+
+Dependabot PRs are sorted into three lanes:
+
+| Lane | What | How it merges |
+|---|---|---|
+| GREEN | GitHub Actions minor or patch bumps that only change pinned `uses:` lines; Docker base image digest refreshes (same tag); npm devDependency patch or minor bumps | `.github/workflows/dependabot-automerge.yml` enables auto-merge (rebase), and GitHub merges once every required check passes |
+| AMBER | Runtime patch or minor bumps, lockfile regenerations | Reviewed and merged by hand |
+| RED | Any major on a runtime dependency; anything touching security controls, auth, CSP, rate limits, verdict logic, prompts, workflow permissions, Dockerfile bases beyond a digest refresh, keys or paid calls | Reviewed and merged by hand |
+
+The workflow never checks out or runs PR code. It reads Dependabot's metadata and the PR's file list through the API, checks every dependency in a grouped PR on its own, and leaves anything it cannot prove is GREEN for manual review. It does nothing until "Allow auto-merge" is turned on in the repository settings.
+
 ## Contributing
 
 Pull requests welcome. Please open an issue first for major changes.
