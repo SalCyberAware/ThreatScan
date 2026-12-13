@@ -1,0 +1,596 @@
+openapi: 3.1.0
+info:
+  title: ThreatScan backend API
+  version: "1.0.0"
+  summary: Multi-engine threat intelligence lookups for URLs, IPs, file hashes and domains.
+  description: |
+    Describes the public HTTP endpoints served by `backend/server.js`. Written
+    by reading the code; nothing here is generated, and no endpoint is listed
+    that the code does not serve. See `docs/API.md` for how this file was
+    checked and for the behaviour it cannot express exactly.
+
+    Conventions that apply to every endpoint:
+
+    - Every error that is not part of an event stream is a JSON object with a
+      single `error` string (schema `Error`).
+    - In production (`NODE_ENV=production`) a request whose `Origin` header is
+      present and differs from the configured frontend origin is refused with
+      403 before any route runs. Requests without an `Origin` header pass.
+    - Unknown paths, including unknown `/api` paths, return 404.
+    - The scan endpoints are rate limited per client (see `RateLimit-*`
+      headers). In production the client is keyed on the `X-Real-IP` header
+      set by the hosting edge; elsewhere on the connection address.
+    - Results are cached in memory for 5 minutes per (type, lowercased query),
+      shared by all three scan endpoints. A cached answer is marked
+      `cached: true`.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:4000
+    description: Local development (the default PORT is 4000).
+tags:
+  - name: health
+  - name: scan
+paths:
+  /api/health:
+    get:
+      tags: [health]
+      operationId: getHealth
+      summary: Liveness, running commit and which engines have a key configured.
+      description: Not rate limited. Makes no upstream calls.
+      responses:
+        "200":
+          description: The service is up.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "403":
+          $ref: "#/components/responses/OriginNotAllowed"
+  /api/scan/stream:
+    get:
+      tags: [scan]
+      operationId: scanStream
+      summary: Scan one indicator, streaming each engine's result as it arrives.
+      description: |
+        Server-Sent Events. The stream sends one `start` event, then one
+        `engine` event per engine (in completion order), then one `done` event,
+        and closes. If the 30 second global timeout fires first, an extra
+        `engine` event with `id: "_timeout"` and `verdict: "info"` is sent
+        before `done`. A cached answer replays the stored engine results with
+        `cached: true`.
+
+        Each event is written as `event: <name>` followed by
+        `data: <JSON>`. The JSON shapes are `StreamStartEvent`, `EngineResult`
+        and `StreamDoneEvent`.
+
+        Validation errors (400) are plain JSON responses sent before the
+        stream starts. A fault after the stream has started closes the stream
+        without an error body.
+      parameters:
+        - $ref: "#/components/parameters/Query"
+        - $ref: "#/components/parameters/Type"
+      responses:
+        "200":
+          description: An event stream (`text/event-stream`).
+          headers:
+            RateLimit-Policy:
+              $ref: "#/components/headers/RateLimit-Policy"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            Cache-Control:
+              description: Always `no-cache`.
+              schema:
+                type: string
+                const: no-cache
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  SSE frames. Event names and their `data` JSON:
+                  `start` (StreamStartEvent), `engine` (EngineResult),
+                  `done` (StreamDoneEvent).
+              examples:
+                stream:
+                  summary: Shape of a short stream (values are illustrative).
+                  value: |
+                    event: start
+                    data: {"query":"example.com","type":"domain","total":11,"cached":false}
+
+                    event: engine
+                    data: {"id":"whois","verdict":"info"}
+
+                    event: done
+                    data: {"verdict":"clean","score":0,"malicious":0,"suspicious":0,"clean":1,"cached":false,"scannedAt":"2026-12-13T00:00:00.000Z"}
+        "400":
+          $ref: "#/components/responses/BadScanRequest"
+        "403":
+          $ref: "#/components/responses/OriginNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyScans"
+  /api/scan/bulk:
+    get:
+      tags: [scan]
+      operationId: scanBulk
+      summary: Scan up to 20 indicators one after another, streaming one result per indicator.
+      description: |
+        Server-Sent Events. `queries` is split on commas and newlines; each
+        part is trimmed and validated like `query` on the single scan
+        endpoints, invalid parts are dropped silently, and duplicates are
+        removed. The type of each indicator is always auto-detected; this
+        endpoint has no `type` parameter.
+
+        The stream sends one `start` event, then for each indicator a
+        `progress` event followed by a `result` event, then one `done` event.
+        An indicator whose type cannot be detected gets a `result` with
+        `verdict: "invalid"` and makes no engine calls. Per-engine results are
+        not streamed here (they are cached for the single scan endpoints).
+
+        This endpoint has its own, stricter rate limit (10 requests per 15
+        minutes per client).
+      parameters:
+        - name: queries
+          in: query
+          required: true
+          description: Indicators separated by commas or newlines. At most 20 after validation and de-duplication.
+          schema:
+            type: string
+          example: "example.com,198.51.100.7"
+      responses:
+        "200":
+          description: An event stream (`text/event-stream`).
+          headers:
+            RateLimit-Policy:
+              $ref: "#/components/headers/RateLimit-Policy"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            Cache-Control:
+              description: Always `no-cache`.
+              schema:
+                type: string
+                const: no-cache
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  SSE frames. Event names and their `data` JSON:
+                  `start` (BulkStartEvent), `progress` (BulkProgressEvent),
+                  `result` (BulkResult), `done` (BulkDoneEvent).
+        "400":
+          description: |
+            `queries` is missing or empty, no part of it is a valid query, or
+            more than 20 remain after validation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                missing:
+                  value:
+                    error: queries parameter required
+                noneValid:
+                  value:
+                    error: No valid queries found
+                tooMany:
+                  value:
+                    error: Maximum 20 queries per request (received 21)
+        "403":
+          $ref: "#/components/responses/OriginNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyScans"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/scan:
+    post:
+      tags: [scan]
+      operationId: scanJson
+      summary: Scan one indicator and return every engine result in one JSON response.
+      description: |
+        The non-streaming form of `/api/scan/stream`. Shares its rate limit
+        bucket (60 requests per 15 minutes per client) and its cache. The
+        request body is limited to 10 kB of JSON.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScanRequest"
+            example:
+              query: example.com
+      responses:
+        "200":
+          description: The aggregated scan result.
+          headers:
+            RateLimit-Policy:
+              $ref: "#/components/headers/RateLimit-Policy"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScanResult"
+        "400":
+          description: |
+            Missing or invalid `query`, a `type` outside the allowed values, an
+            indicator whose type cannot be detected, or a body that is not
+            valid JSON.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                invalidQuery:
+                  value:
+                    error: Invalid or missing query.
+                invalidType:
+                  value:
+                    error: Invalid type.
+                undetected:
+                  value:
+                    error: Could not detect input type.
+                malformedJson:
+                  value:
+                    error: Malformed JSON in request body.
+        "403":
+          $ref: "#/components/responses/OriginNotAllowed"
+        "413":
+          description: The JSON body is larger than 10 kB.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: Request body too large.
+        "429":
+          $ref: "#/components/responses/TooManyScans"
+        "500":
+          $ref: "#/components/responses/InternalError"
+components:
+  parameters:
+    Query:
+      name: query
+      in: query
+      required: true
+      description: |
+        The indicator to scan. Trimmed; must be 1 to 2048 characters and must
+        not contain NUL, CR or LF. Sent more than once, it is rejected with 400.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 2048
+      example: example.com
+    Type:
+      name: type
+      in: query
+      required: false
+      description: |
+        Force the indicator type. Absent, empty or `auto` means auto-detect
+        (URL with an http or https scheme, IPv4 or IPv6, MD5, SHA-1 or SHA-256
+        hash, then domain).
+      schema:
+        $ref: "#/components/schemas/RequestedType"
+  headers:
+    RateLimit-Policy:
+      description: Limit and window in seconds, `<limit>;w=<seconds>` (IETF draft 6 format), for example `60;w=900`.
+      schema:
+        type: string
+    RateLimit-Limit:
+      description: Requests allowed in the window (60 for the single scan endpoints, 10 for bulk).
+      schema:
+        type: integer
+    RateLimit-Remaining:
+      description: Requests left in the current window.
+      schema:
+        type: integer
+    RateLimit-Reset:
+      description: Seconds until the window resets.
+      schema:
+        type: integer
+    Retry-After:
+      description: Seconds to wait before retrying. Sent only on 429.
+      schema:
+        type: integer
+  responses:
+    BadScanRequest:
+      description: Missing or invalid `query`, a `type` outside the allowed values, or an indicator whose type cannot be detected.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            invalidQuery:
+              value:
+                error: Invalid or missing query.
+            invalidType:
+              value:
+                error: Invalid type.
+            undetected:
+              value:
+                error: Could not detect input type.
+    OriginNotAllowed:
+      description: Production only. The request carried an `Origin` header that is not the configured frontend origin.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Origin not allowed.
+    TooManyScans:
+      description: |
+        The client used up its window (60 per 15 minutes for the single scan
+        endpoints, 10 per 15 minutes for bulk). The body is a JSON `error`
+        string asking the client to retry in 15 minutes.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/Retry-After"
+        RateLimit-Policy:
+          $ref: "#/components/headers/RateLimit-Policy"
+        RateLimit-Limit:
+          $ref: "#/components/headers/RateLimit-Limit"
+        RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimit-Remaining"
+        RateLimit-Reset:
+          $ref: "#/components/headers/RateLimit-Reset"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalError:
+      description: |
+        An unhandled fault before any response was sent. The message is
+        scrubbed of filesystem paths and cut to 200 characters.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+      additionalProperties: false
+    RequestedType:
+      type: string
+      enum: [auto, url, ip, hash, domain]
+    IndicatorType:
+      type: string
+      description: The type a scan ran as.
+      enum: [url, ip, hash, domain]
+    Verdict:
+      type: string
+      description: Aggregated verdict. `malicious` at a score of 50 or more, `suspicious` at 20 or more, otherwise `clean`.
+      enum: [malicious, suspicious, clean]
+    Health:
+      type: object
+      required: [status, commit, node, engines, uptime, cacheSize]
+      properties:
+        status:
+          type: string
+          const: ok
+        commit:
+          type: string
+          description: The git commit the process runs, or `unknown` when the platform does not provide one.
+        node:
+          type: string
+          description: Node.js major version, for example `"24"`.
+        engines:
+          type: object
+          description: One entry per engine id. Reports only whether a key is configured, never the key.
+          additionalProperties:
+            type: string
+            enum:
+              - active
+              - inactive (no key set)
+              - active (no key needed)
+        uptime:
+          type: number
+          description: Process uptime in seconds.
+        cacheSize:
+          type: integer
+          description: Entries in the in-memory result cache (at most 500).
+    ScanRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: The indicator. Same rules as the `query` parameter.
+        type:
+          $ref: "#/components/schemas/RequestedType"
+    EngineId:
+      type: string
+      enum:
+        - virustotal
+        - abuseipdb
+        - urlscan
+        - malwarebazaar
+        - otx
+        - greynoise
+        - ipinfo
+        - urlhaus
+        - safebrowsing
+        - threatfox
+        - whois
+    EngineResult:
+      type: object
+      description: |
+        One engine's answer. Only `id` and `verdict` are common to every
+        engine; the other fields depend on the engine and on the indicator
+        type, so the object is open. `skipped` means the engine's key is not
+        configured, `error` means the call failed or timed out, and `info`
+        means the engine does not score this indicator type (or returned
+        context only, such as WHOIS or IP geolocation). Results with
+        `skipped`, `error` or `info` do not count toward the score.
+      required: [id, verdict]
+      properties:
+        id:
+          description: Engine id, or `_timeout` for the global timeout notice on the stream endpoint.
+          anyOf:
+            - $ref: "#/components/schemas/EngineId"
+            - type: string
+              const: _timeout
+        verdict:
+          type: string
+          enum: [malicious, suspicious, clean, info, skipped, error, unknown]
+        detail:
+          type: string
+          description: Human readable note. Error details are scrubbed of filesystem paths and cut to 200 characters.
+        link:
+          type: string
+        country:
+          type: [string, "null"]
+        tags:
+          type: array
+          items:
+            type: string
+      additionalProperties: true
+    ScanSummary:
+      type: object
+      required: [verdict, score, malicious, suspicious, clean, cached, scannedAt]
+      properties:
+        verdict:
+          $ref: "#/components/schemas/Verdict"
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Weighted share of engines reporting malicious (full weight) or suspicious (40 percent weight).
+        malicious:
+          type: integer
+          description: Engines that reported malicious.
+        suspicious:
+          type: integer
+        clean:
+          type: integer
+        cached:
+          type: boolean
+        scannedAt:
+          type: string
+          format: date-time
+          description: When the scan ran (for a cached answer, when the original scan ran).
+    ScanResult:
+      description: Response of `POST /api/scan`.
+      allOf:
+        - $ref: "#/components/schemas/ScanSummary"
+        - type: object
+          required: [query, type, engines]
+          properties:
+            query:
+              type: string
+            type:
+              $ref: "#/components/schemas/IndicatorType"
+            engines:
+              type: array
+              items:
+                $ref: "#/components/schemas/EngineResult"
+    StreamStartEvent:
+      type: object
+      required: [query, type, total, cached]
+      properties:
+        query:
+          type: string
+        type:
+          $ref: "#/components/schemas/IndicatorType"
+        total:
+          type: integer
+          description: Number of engine events that will follow (not counting a `_timeout` notice).
+        cached:
+          type: boolean
+    StreamDoneEvent:
+      $ref: "#/components/schemas/ScanSummary"
+    BulkStartEvent:
+      type: object
+      required: [total, queries]
+      properties:
+        total:
+          type: integer
+        queries:
+          type: array
+          items:
+            type: string
+    BulkProgressEvent:
+      type: object
+      required: [index, query, type, status]
+      properties:
+        index:
+          type: integer
+        query:
+          type: string
+        type:
+          type: string
+          enum: [url, ip, hash, domain, unknown]
+        status:
+          type: string
+          const: scanning
+    BulkResult:
+      type: object
+      description: |
+        One indicator's outcome. For `verdict: "invalid"` only `index`,
+        `query`, `type`, `verdict`, `detail` and `cached` are present. A
+        cached result has no `scannedAt`.
+      required: [index, query, type, verdict, cached]
+      properties:
+        index:
+          type: integer
+        query:
+          type: string
+        type:
+          type: string
+          enum: [url, ip, hash, domain, unknown]
+        verdict:
+          type: string
+          enum: [malicious, suspicious, clean, invalid]
+        detail:
+          type: string
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        malicious:
+          type: integer
+        suspicious:
+          type: integer
+        clean:
+          type: integer
+        cached:
+          type: boolean
+        scannedAt:
+          type: string
+          format: date-time
+    BulkDoneEvent:
+      type: object
+      required: [total, malicious, suspicious, clean, invalid, results]
+      properties:
+        total:
+          type: integer
+        malicious:
+          type: integer
+        suspicious:
+          type: integer
+        clean:
+          type: integer
+        invalid:
+          type: integer
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkResult"
